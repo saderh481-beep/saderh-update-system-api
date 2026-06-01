@@ -3,6 +3,7 @@ const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
+const { parse } = require('semver');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -10,10 +11,11 @@ const PORT = process.env.PORT || 3000;
 // Middleware
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: true })); // To parse URL-encoded bodies
 
 // Directories
 const APKS_DIR = path.join(__dirname, 'apks');
-const VERSION_FILE = path.join(__dirname, 'version.json');
+const VERSIONS_FILE = path.join(__dirname, 'versions.json');
 
 // Ensure apks directory exists
 if (!fs.existsSync(APKS_DIR)) {
@@ -26,51 +28,55 @@ const storage = multer.diskStorage({
     cb(null, APKS_DIR);
   },
   filename: function (req, file, cb) {
-    // Expecting file name like app-v1.0.0.apk
+    // We will ignore the original filename and set it based on the version from the form data
+    // However, multer needs a filename to store the file temporarily. We'll set it to the originalname for now and then rename.
     cb(null, file.originalname);
   }
 });
 
 const upload = multer({ storage: storage });
 
-// Helper to read version file
-function getVersionInfo() {
+// Helper to read versions file
+function getVersions() {
   try {
-    if (fs.existsSync(VERSION_FILE)) {
-      const data = fs.readFileSync(VERSION_FILE, 'utf8');
+    if (fs.existsSync(VERSIONS_FILE)) {
+      const data = fs.readFileSync(VERSIONS_FILE, 'utf8');
       return JSON.parse(data);
     }
   } catch (error) {
-    console.error('Error reading version file:', error);
+    console.error('Error reading versions file:', error);
   }
-  return null;
+  return []; // Return empty array if file doesn't exist or error
 }
 
-// Helper to write version file
-function setVersionInfo(versionInfo) {
+// Helper to write versions file
+function setVersions(versions) {
   try {
-    fs.writeFileSync(VERSION_FILE, JSON.stringify(versionInfo, null, 2), 'utf8');
+    // Sort versions by semver descending (latest first)
+    versions.sort((a, b) => {
+      return parse(b.version).compare(parse(a.version));
+    });
+    fs.writeFileSync(VERSIONS_FILE, JSON.stringify(versions, null, 2), 'utf8');
     return true;
   } catch (error) {
-    console.error('Error writing version file:', error);
+    console.error('Error writing versions file:', error);
     return false;
   }
 }
 
-// Route to check for updates
+// Route to check for updates (returns the latest version)
 app.get('/api/update/check', (req, res) => {
-  const versionInfo = getVersionInfo();
-  if (!versionInfo) {
-    return res.status(500).json({ error: 'Version information not available' });
+  const versions = getVersions();
+  if (versions.length === 0) {
+    return res.status(404).json({ error: 'No versions available' });
   }
-
-  // Construct download URL (assuming the API is hosted at the same domain)
-  const downloadUrl = `${req.protocol}://${req.get('host')}/api/download/${versionInfo.version}`;
-
+  // The versions are already sorted descending by setVersions, so the first is the latest
+  const latest = versions[0];
+  const downloadUrl = `${req.protocol}://${req.get('host')}/api/download/${latest.version}`;
   res.json({
-    version: versionInfo.version,
-    releaseNotes: versionInfo.releaseNotes || '',
-    mandatory: versionInfo.mandatory || false,
+    version: latest.version,
+    releaseNotes: latest.releaseNotes || '',
+    mandatory: latest.mandatory || false,
     downloadUrl: downloadUrl
   });
 });
@@ -78,7 +84,7 @@ app.get('/api/update/check', (req, res) => {
 // Route to download APK by version
 app.get('/api/download/:version', (req, res) => {
   const version = req.params.version;
-  const fileName = `app-v${version}.apk`;
+  const fileName = `sader_mobil-v${version}.apk`;
   const filePath = path.join(APKS_DIR, fileName);
 
   if (!fs.existsSync(filePath)) {
@@ -93,7 +99,7 @@ app.get('/api/download/:version', (req, res) => {
   });
 });
 
-// Route to upload a new APK and set version info
+// Route to upload a new APK
 app.post('/api/upload', upload.single('apk'), (req, res) => {
   try {
     const { version, releaseNotes, mandatory } = req.body;
@@ -101,9 +107,9 @@ app.post('/api/upload', upload.single('apk'), (req, res) => {
       return res.status(400).json({ error: 'Version is required' });
     }
 
-    // Validate version format (simple check)
-    if (!/^\d+\.\d+\.\d+$/.test(version)) {
-      return res.status(400).json({ error: 'Invalid version format. Use MAJOR.MINOR.PATCH' });
+    // Validate version format (semver)
+    if (!parse(version)) {
+      return res.status(400).json({ error: 'Invalid version format. Use semver (e.g., 1.0.0)' });
     }
 
     // Check if file was uploaded
@@ -111,7 +117,13 @@ app.post('/api/upload', upload.single('apk'), (req, res) => {
       return res.status(400).json({ error: 'No APK file uploaded' });
     }
 
-    // Optionally, you can validate the file extension or MIME type here
+    // Define the new file name
+    const newFileName = `sader_mobil-v${version}.apk`;
+    const oldFilePath = path.join(APKS_DIR, req.file.filename);
+    const newFilePath = path.join(APKS_DIR, newFileName);
+
+    // Rename the file
+    fs.renameSync(oldFilePath, newFilePath);
 
     // Prepare version info
     const versionInfo = {
@@ -121,14 +133,19 @@ app.post('/api/upload', upload.single('apk'), (req, res) => {
       uploadedAt: new Date().toISOString()
     };
 
-    // Save version info
-    if (setVersionInfo(versionInfo)) {
+    // Read existing versions, add the new one, and save
+    let versions = getVersions();
+    // Remove any existing entry for this version (to avoid duplicates)
+    versions = versions.filter(v => v.version !== version);
+    versions.push(versionInfo);
+    if (setVersions(versions)) {
       res.json({ 
         message: 'APK uploaded successfully', 
         version: version,
-        fileName: req.file.filename 
+        fileName: newFileName 
       });
     } else {
+      // Try to revert the file rename? For now, just error.
       res.status(500).json({ error: 'Failed to save version information' });
     }
   } catch (error) {
@@ -137,13 +154,10 @@ app.post('/api/upload', upload.single('apk'), (req, res) => {
   }
 });
 
-// Route to get current version info (for admin)
-app.get('/api/version', (req, res) => {
-  const versionInfo = getVersionInfo();
-  if (!versionInfo) {
-    return res.status(404).json({ error: 'No version information available' });
-  }
-  res.json(versionInfo);
+// Route to get all versions (for admin)
+app.get('/api/versions', (req, res) => {
+  const versions = getVersions();
+  res.json(versions);
 });
 
 // Serve static files from apks directory (optional, for direct access)
@@ -157,5 +171,5 @@ app.get('/health', (req, res) => {
 app.listen(PORT, () => {
   console.log(`Update API server running on port ${PORT}`);
   console.log(`APKs directory: ${APKS_DIR}`);
-  console.log(`Version file: ${VERSION_FILE}`);
+  console.log(`Versions file: ${VERSIONS_FILE}`);
 });
